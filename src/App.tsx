@@ -186,7 +186,7 @@ function App() {
     <div className="ornament ornament-top" aria-hidden="true" />
     <header className="topbar">
       <div className="brand-mark"><MoonStar size={25}/></div>
-      <div><div className="eyebrow">THE MISRI CALENDAR</div><h1>Dawoodi Bohra Calendar</h1></div>
+      <div><div className="eyebrow">THE MISRI CALENDAR</div><h1>BohraDay</h1></div>
       <div className="topbar-spacer" />
       <button className="today-btn" onClick={goToday}>Today</button>
     </header>

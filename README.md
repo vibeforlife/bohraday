@@ -1,6 +1,6 @@
-# Dawoodi Bohra Calendar
+# BohraDay
 
-A React + TypeScript + Vite application for a responsive Dawoodi Bohra calendar. The calendar supports Gregorian-first and Hijri-first browsing, date conversion, and miqaat listings.
+BohraDay is a React + TypeScript + Vite application for a responsive Dawoodi Bohra calendar. The calendar supports Gregorian-first and Hijri-first browsing, date conversion, and miqaat listings.
 
 ## Current scope
 
