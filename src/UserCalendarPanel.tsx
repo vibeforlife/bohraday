@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 import {
   createUserWithEmailAndPassword, onAuthStateChanged, sendEmailVerification,
@@ -6,10 +6,16 @@ import {
 } from 'firebase/auth';
 import type { User } from 'firebase/auth';
 import { auth } from './firebase';
+import { convertGregorianToHijri, convertHijriToGregorian } from './api';
 import { exportEventsCsv, listUserEvents, parseEventsCsv, removeUserEvent, saveUserEvent } from './userEvents';
 import type { UserEvent, RepeatRule } from './userEvents';
 
-const empty = { title: '', gregorianDate: new Date().toISOString().slice(0, 10), bohraDate: '', notes: '', repeat: 'none' as RepeatRule, color: '#c8a96a' };
+const empty = { title: '', gregorianDate: '', bohraDate: '', notes: '', repeat: 'none' as RepeatRule, color: '#c8a96a' };
+const BOHRA_MONTHS = [
+  'Moharrum', 'Safar', 'Rabi-ul-Awwal', 'Rabi-ul-Thani',
+  'Jumada-ul-Ula', 'Jumada-ul-Ukhra', 'Rajab', 'Sha’ban',
+  'Ramadan', 'Shawwal', 'Zilqad', 'Zilhajj',
+];
 
 export default function UserCalendarPanel({ onEventsChange }: { onEventsChange: (events: UserEvent[]) => void }) {
   const [user, setUser] = useState<User | null>(null);
@@ -19,6 +25,9 @@ export default function UserCalendarPanel({ onEventsChange }: { onEventsChange: 
   const [message, setMessage] = useState('');
   const [events, setEvents] = useState<UserEvent[]>([]);
   const [form, setForm] = useState(empty);
+  const [bohraParts, setBohraParts] = useState({ year: '', month: '', day: '' });
+  const [dateConverting, setDateConverting] = useState(false);
+  const conversionRequest = useRef(0);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => onAuthStateChanged(auth, setUser), []);
@@ -50,13 +59,63 @@ export default function UserCalendarPanel({ onEventsChange }: { onEventsChange: 
     finally { setBusy(false); }
   }
 
+  async function handleGregorianDate(value: string) {
+    const request = ++conversionRequest.current;
+    setForm(previous => ({ ...previous, gregorianDate: value, bohraDate: '' }));
+    setBohraParts({ year: '', month: '', day: '' });
+    if (!value) { setDateConverting(false); setMessage(''); return; }
+    setDateConverting(true); setMessage('Converting Gregorian date to Bohra date…');
+    try {
+      const result = await convertGregorianToHijri(value);
+      if (request !== conversionRequest.current) return;
+      const [year, month, day] = result.date.split('-');
+      setBohraParts({ year, month: String(Number(month)), day: String(Number(day)) });
+      setForm(previous => ({ ...previous, gregorianDate: value, bohraDate: result.date }));
+      setMessage('Bohra date filled automatically.');
+    } catch (error) {
+      if (request === conversionRequest.current) setMessage(error instanceof Error ? `Could not convert this date: ${error.message}` : 'Could not convert this date. Please retry.');
+    } finally {
+      if (request === conversionRequest.current) setDateConverting(false);
+    }
+  }
+
+  async function handleBohraParts(next: { year: string; month: string; day: string }) {
+    setBohraParts(next);
+    const request = ++conversionRequest.current;
+    const year = next.year.trim();
+    const month = Number(next.month);
+    const day = Number(next.day);
+    const complete = /^\d{3,4}$/.test(year) && Number.isInteger(month) && month >= 1 && month <= 12
+      && Number.isInteger(day) && day >= 1 && day <= 30;
+    if (!complete) {
+      setForm(previous => ({ ...previous, bohraDate: '', gregorianDate: '' }));
+      setDateConverting(false); setMessage(''); return;
+    }
+    const bohraDate = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    setForm(previous => ({ ...previous, bohraDate, gregorianDate: '' }));
+    setDateConverting(true); setMessage('Converting Bohra date to Gregorian date…');
+    try {
+      const result = await convertHijriToGregorian(bohraDate);
+      if (request !== conversionRequest.current) return;
+      setForm(previous => ({ ...previous, bohraDate, gregorianDate: result.date }));
+      setMessage('Gregorian date filled automatically.');
+    } catch (error) {
+      if (request === conversionRequest.current) setMessage(error instanceof Error ? `Could not convert this Bohra date: ${error.message}` : 'Could not convert this Bohra date. Please retry.');
+    } finally {
+      if (request === conversionRequest.current) setDateConverting(false);
+    }
+  }
+
   async function addEvent(e: FormEvent) {
     e.preventDefault(); if (!user) return;
+    if (dateConverting || !/^\d{4}-\d{2}-\d{2}$/.test(form.gregorianDate) || !/^\d{3,4}-\d{2}-\d{2}$/.test(form.bohraDate)) {
+      setMessage('Enter either date and wait for the other calendar date to be converted before saving.'); return;
+    }
     setBusy(true); setMessage('');
     try {
       await saveUserEvent(user.uid, form);
       const updated = await listUserEvents(user.uid); setEvents(updated); onEventsChange(updated);
-      setForm(empty); setMessage('Private event saved.');
+      setForm(empty); setBohraParts({ year: '', month: '', day: '' }); setMessage('Private event saved.');
     } catch (e) { setMessage(e instanceof Error ? e.message : 'Could not save event.'); }
     finally { setBusy(false); }
   }
@@ -92,11 +151,24 @@ export default function UserCalendarPanel({ onEventsChange }: { onEventsChange: 
       {!user.emailVerified ? <p className="notice">Verify your email before using your private calendar. <button type="button" onClick={() => sendEmailVerification(user).then(() => setMessage('Verification email sent.'))}>Resend verification</button> After verifying, sign out and sign in again.</p> : <>
       <form className="event-form" onSubmit={addEvent}>
         <label>Event name</label><input required value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="Family gathering"/>
-        <div className="form-two"><div><label>Gregorian date</label><input type="date" required value={form.gregorianDate} onChange={e => setForm({ ...form, gregorianDate: e.target.value })}/></div><div><label>Bohra date</label><input required pattern="[0-9]{3,4}-[0-9]{2}-[0-9]{2}" title="Use YYYY-MM-DD, for example 1448-06-19" placeholder="1448-06-19" value={form.bohraDate} onChange={e => setForm({ ...form, bohraDate: e.target.value })}/></div></div>
+        <div className="form-two">
+          <div><label>Gregorian date</label><input type="date" required value={form.gregorianDate} onChange={e => void handleGregorianDate(e.target.value)}/></div>
+          <div className="bohra-date-fields">
+            <label>Bohra date</label>
+            <div className="bohra-date-parts">
+              <input aria-label="Bohra year" inputMode="numeric" pattern="[0-9]{3,4}" placeholder="Year" required value={bohraParts.year} onChange={e => void handleBohraParts({ ...bohraParts, year: e.target.value.replace(/\D/g, '').slice(0, 4) })}/>
+              <select aria-label="Bohra month" required value={bohraParts.month} onChange={e => void handleBohraParts({ ...bohraParts, month: e.target.value })}>
+                <option value="">Month</option>{BOHRA_MONTHS.map((name, index) => <option key={name} value={String(index + 1)}>{String(index + 1).padStart(2, '0')} · {name}</option>)}
+              </select>
+              <input aria-label="Bohra day" type="number" min="1" max="30" placeholder="Day" required value={bohraParts.day} onChange={e => void handleBohraParts({ ...bohraParts, day: e.target.value })}/>
+            </div>
+          </div>
+        </div>
+        <p className="date-help">Enter either date. The other calendar date will be filled automatically.</p>
         <label>Repeat</label><select value={form.repeat} onChange={e => setForm({ ...form, repeat: e.target.value as RepeatRule })}><option value="none">Does not repeat</option><option value="gregorian-yearly">Every Gregorian year</option><option value="bohra-yearly">Every Bohra year</option><option value="both-yearly">Both calendars (independent)</option></select>
         <label>Notes</label><textarea rows={2} value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })}/>
         <label>Event colour</label><input type="color" value={form.color} onChange={e => setForm({ ...form, color: e.target.value })}/>
-        <button className="primary-action" disabled={busy}>Save private event</button>
+        <button className="primary-action" disabled={busy || dateConverting || !form.gregorianDate || !form.bohraDate}>Save private event</button>
       </form>
       <div className="event-tools"><label className="import-label">Import CSV<input type="file" accept=".csv,text/csv" onChange={importCsv}/></label><button type="button" onClick={downloadCsv}>Export CSV</button></div>
       <div className="personal-event-list">{events.map(event => <article key={event.id}><span className="event-color" style={{ background: event.color }}/><div><strong>{event.title}</strong><small>{event.gregorianDate} · {event.bohraDate} · {event.repeat}</small></div><button type="button" aria-label={`Delete ${event.title}`} onClick={async () => { if (!user || !confirm(`Delete ${event.title}?`)) return; await removeUserEvent(user.uid, event.id); const updated = await listUserEvents(user.uid); setEvents(updated); onEventsChange(updated); }}>×</button></article>)}</div>

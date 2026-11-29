@@ -79,19 +79,68 @@ export function parseEventsCsv(text: string): Array<Omit<UserEvent, 'id' | 'crea
   });
 }
 
-export function occurrencesForYear(event: UserEvent, year: number, convertBohraToGregorian?: (date: string) => string | undefined): string[] {
-  const dates = new Set<string>();
-  if (event.repeat === 'none') return event.gregorianDate.startsWith(String(year)) ? [event.gregorianDate] : [];
-  if (event.repeat === 'gregorian-yearly' || event.repeat === 'both-yearly') {
-    const [, month, day] = event.gregorianDate.split('-').map(Number);
-    const candidate = new Date(year, month - 1, day);
-    if (candidate.getFullYear() === year && candidate.getMonth() === month - 1 && candidate.getDate() === day) dates.add(`${year}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`);
+export type EventDateConverter = (date: string) => Promise<{ date: string }>;
+
+/**
+ * Expand recurring personal events into the visible Gregorian years.
+ * Bohra-year recurrences are resolved through the calendar conversion API;
+ * no arithmetic Hijri-year approximation is used.
+ */
+export async function expandUserEventOccurrences(
+  events: UserEvent[],
+  years: number[],
+  visibleDates: Set<string>,
+  convertGregorianToBohra: EventDateConverter,
+  convertBohraToGregorian: EventDateConverter,
+): Promise<Array<{ event: UserEvent; date: string }>> {
+  const occurrences = new Map<string, { event: UserEvent; date: string }>();
+  const sortedYears = [...new Set(years)].sort((a, b) => a - b);
+
+  for (const event of events) {
+    for (const year of sortedYears) {
+      if (event.repeat === 'none') {
+        if (event.gregorianDate.startsWith(`${year}-`) && visibleDates.has(event.gregorianDate)) {
+          occurrences.set(`${event.id}|${event.gregorianDate}`, { event, date: event.gregorianDate });
+        }
+        continue;
+      }
+
+      if (event.repeat === 'gregorian-yearly' || event.repeat === 'both-yearly') {
+        const [, month, day] = event.gregorianDate.split('-').map(Number);
+        const candidate = new Date(year, month - 1, day);
+        if (candidate.getFullYear() === year && candidate.getMonth() === month - 1 && candidate.getDate() === day) {
+          const date = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+          if (visibleDates.has(date)) occurrences.set(`${event.id}|${date}`, { event, date });
+        }
+      }
+
+      if (event.repeat === 'bohra-yearly' || event.repeat === 'both-yearly') {
+        try {
+          const [start, end] = await Promise.all([
+            convertGregorianToBohra(`${year}-01-01`),
+            convertGregorianToBohra(`${year}-12-31`),
+          ]);
+          const firstBohraYear = Number(start.date.slice(0, 4));
+          const lastBohraYear = Number(end.date.slice(0, 4));
+          const [, month, day] = event.bohraDate.split('-').map(Number);
+          for (let bohraYear = firstBohraYear - 1; bohraYear <= lastBohraYear + 1; bohraYear++) {
+            try {
+              const converted = await convertBohraToGregorian(
+                `${bohraYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+              );
+              if (converted.date.startsWith(`${year}-`) && visibleDates.has(converted.date)) {
+                occurrences.set(`${event.id}|${converted.date}`, { event, date: converted.date });
+              }
+            } catch {
+              // A Bohra date that does not exist in a particular year is skipped.
+            }
+          }
+        } catch {
+          // A temporary conversion failure must not suppress Gregorian recurrences.
+        }
+      }
+    }
   }
-  if (event.repeat === 'bohra-yearly' || event.repeat === 'both-yearly') {
-    const [baseYear, month, day] = event.bohraDate.split('-').map(Number);
-    const candidate = `${baseYear + (year - Number(event.gregorianDate.slice(0,4)))}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
-    const converted = convertBohraToGregorian?.(candidate);
-    if (converted?.startsWith(String(year))) dates.add(converted);
-  }
-  return [...dates].sort();
+
+  return [...occurrences.values()].sort((a, b) => a.date.localeCompare(b.date));
 }

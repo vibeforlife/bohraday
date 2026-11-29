@@ -8,6 +8,7 @@ import {
 } from './api';
 import type { CalendarDay, Miqaat } from './types';
 import UserCalendarPanel from './UserCalendarPanel';
+import { expandUserEventOccurrences } from './userEvents';
 import type { UserEvent } from './userEvents';
 
 type View = 'month' | 'year';
@@ -109,52 +110,15 @@ function App() {
       setPersonalOccurrences([]);
       return () => { active = false; };
     }
-    (async () => {
-      const occurrences: Array<{ event: UserEvent; date: string }> = [];
-      for (const event of personalEvents) {
-        for (const year of years) {
-          if (event.repeat === 'none') {
-            if (event.gregorianDate.startsWith(`${year}-`)) occurrences.push({ event, date: event.gregorianDate });
-            continue;
-          }
-          if (event.repeat === 'gregorian-yearly' || event.repeat === 'both-yearly') {
-            const [, month, day] = event.gregorianDate.split('-').map(Number);
-            const candidate = new Date(year, month - 1, day);
-            if (candidate.getFullYear() === year && candidate.getMonth() === month - 1 && candidate.getDate() === day) {
-              occurrences.push({ event, date: `${year}-${pad(month)}-${pad(day)}` });
-            }
-          }
-          if (event.repeat === 'bohra-yearly' || event.repeat === 'both-yearly') {
-            try {
-              const [start, end] = await Promise.all([
-                convertGregorianToHijri(`${year}-01-01`),
-                convertGregorianToHijri(`${year}-12-31`)
-              ]);
-              const firstHijriYear = Number(start.date.slice(0, 4));
-              const lastHijriYear = Number(end.date.slice(0, 4));
-              const [, month, day] = event.bohraDate.split('-').map(Number);
-              for (let hy = firstHijriYear - 1; hy <= lastHijriYear + 1; hy++) {
-                try {
-                  const converted = await convertHijriToGregorian(`${hy}-${pad(month)}-${pad(day)}`);
-                  if (converted.date.startsWith(`${year}-`)) occurrences.push({ event, date: converted.date });
-                } catch {
-                  // A non-existent Bohra calendar date in this year is skipped, not shifted.
-                }
-              }
-            } catch {
-              // Preserve the rest of the calendar if recurrence conversion is temporarily unavailable.
-            }
-          }
-        }
-      }
-      if (active) {
-        const unique = new Map<string, { event: UserEvent; date: string }>();
-        occurrences
-          .filter(item => visibleDates.has(item.date))
-          .forEach(item => unique.set(`${item.event.id}|${item.date}`, item));
-        setPersonalOccurrences([...unique.values()]);
-      }
-    })();
+    expandUserEventOccurrences(
+      personalEvents,
+      years,
+      visibleDates,
+      convertGregorianToHijri,
+      async date => convertHijriToGregorian(date),
+    ).then(occurrences => {
+      if (active) setPersonalOccurrences(occurrences);
+    });
     return () => { active = false; };
   }, [personalEvents, days, yearDays, view]);
 
@@ -233,14 +197,20 @@ function App() {
           const hd = hijriParts(day.hijriDate)[2];
           const gd = hijriParts(day.gregorianDate)[2];
           const isToday = day.gregorianDate === isoDate(today);
-          const hasPersonalEvent = personalOccurrences.some(item => item.date === day.gregorianDate);
-          const hasEvent = day.miqaats.length > 0 || hasPersonalEvent;
+          const personalForDay = personalOccurrences.filter(item => item.date === day.gregorianDate);
+          const hasPersonalEvent = personalForDay.length > 0;
+          const hasMiqaat = day.miqaats.length > 0;
+          const hasEvent = hasMiqaat || hasPersonalEvent;
           const primary = calendarSystem === 'gregorian' ? gd : hd;
           const secondary = calendarSystem === 'gregorian' ? hd : gd;
-          return <button key={day.gregorianDate} className={`date-cell ${isToday ? 'today' : ''} ${hasEvent ? 'has-event' : ''} ${hasPersonalEvent ? 'has-personal-event' : ''} ${selected?.gregorianDate === day.gregorianDate ? 'selected' : ''}`} onClick={() => setSelected(day)} title={day.miqaats.map(e => e.name).join(', ')}>
+          return <button key={day.gregorianDate} className={`date-cell ${isToday ? 'today' : ''} ${hasEvent ? 'has-event' : ''} ${hasPersonalEvent ? 'has-personal-event' : ''} ${selected?.gregorianDate === day.gregorianDate ? 'selected' : ''}`} onClick={() => setSelected(day)} title={[...day.miqaats.map(e => e.name), ...personalForDay.map(item => item.event.title)].join(', ')}>
             <span className="greg-day">{primary}</span>
             <span className="hijri-day">{pad(secondary)}</span>
-            {hasEvent && <i />}
+            {hasEvent && <span className="event-markers" aria-hidden="true">
+              {hasMiqaat && <i className="miqaat-marker" />}
+              {personalForDay.slice(0, 4).map(item => <i className="personal-marker" key={item.event.id} style={{ backgroundColor: item.event.color }} />)}
+              {personalForDay.length > 4 && <small>+{personalForDay.length - 4}</small>}
+            </span>}
           </button>;
         })}
       </div>
@@ -293,7 +263,7 @@ function App() {
         {!loading && !error && view === 'month' && renderMonth(calendarSystem === 'gregorian' ? gMonth : hMonth - 1, days)}
         {!loading && !error && view === 'year' && <div className="year-grid">{Array.from({ length: 12 }, (_, i) => renderMonth(i, yearDays[i] || [], true))}</div>}
         {selected && <section className="selected-day panel"><div className="panel-heading"><div><span className="eyebrow">SELECTED DAY</span><h3>{selected.hijriFormatted || selected.hijriDate}</h3></div><button className="close-btn" onClick={() => setSelected(null)}>×</button></div><p className="selected-gregorian">{new Date(`${selected.gregorianDate}T12:00:00`).toLocaleDateString('en-CA', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p>{selectedEvents.map((event, i) => <div className="selected-event" key={`m-${event.name}-${i}`}>{event.name}<small>Miqaat · {category(event)}</small></div>)}{selectedPersonalEvents.map(item => <div className="selected-event personal-selected-event" key={`p-${item.event.id}-${item.date}`}>{item.event.title}<small>Personal event · {item.event.repeat === 'none' ? 'Once' : item.event.repeat.replaceAll('-', ' ')}</small></div>)}{!selectedEvents.length && !selectedPersonalEvents.length && <p className="muted">No miqaats or personal events listed for this date.</p>}</section>}
-        <div className="legend"><span><i className="legend-event"/> Miqaat listed</span><span><i className="legend-today"/> Today</span><span>Large number: selected calendar · Small number: other calendar</span></div>
+        <div className="legend"><span><i className="legend-event"/> Miqaat</span><span><i className="legend-personal"/> Personal event</span><span><i className="legend-today"/> Today</span><span>Large number: selected calendar · Small number: other calendar</span></div>
       </div>
 
       <aside className="side-column">
