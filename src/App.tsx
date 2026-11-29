@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CalendarDays, CalendarRange, ChevronLeft, ChevronRight, Search,
   ArrowLeftRight, ExternalLink, Info, MoonStar, Sparkles
@@ -7,6 +7,8 @@ import {
   convertGregorianToHijri, convertHijriToGregorian, getGregorianMonth, isoDate
 } from './api';
 import type { CalendarDay, Miqaat } from './types';
+import UserCalendarPanel from './UserCalendarPanel';
+import type { UserEvent } from './userEvents';
 
 type View = 'month' | 'year';
 type CalendarSystem = 'gregorian' | 'hijri';
@@ -55,6 +57,10 @@ function App() {
   const [hijriInput, setHijriInput] = useState('');
   const [conversion, setConversion] = useState('');
   const [converting, setConverting] = useState(false);
+  const [personalEvents, setPersonalEvents] = useState<UserEvent[]>([]);
+  const [personalOccurrences, setPersonalOccurrences] = useState<Array<{ event: UserEvent; date: string }>>([]);
+  const [eventFilter, setEventFilter] = useState<'all' | 'miqaat' | 'personal'>('all');
+  const handlePersonalEvents = useCallback((items: UserEvent[]) => setPersonalEvents(items), []);
 
   useEffect(() => {
     let alive = true;
@@ -94,6 +100,64 @@ function App() {
     return () => { alive = false; };
   }, [view, calendarSystem, gYear, hYear]);
 
+  useEffect(() => {
+    let active = true;
+    const displayedDays = view === 'year' ? Object.values(yearDays).flat() : days;
+    const years = [...new Set(displayedDays.map(day => Number(day.gregorianDate.slice(0, 4))))];
+    const visibleDates = new Set(displayedDays.map(day => day.gregorianDate));
+    if (!personalEvents.length || !years.length) {
+      setPersonalOccurrences([]);
+      return () => { active = false; };
+    }
+    (async () => {
+      const occurrences: Array<{ event: UserEvent; date: string }> = [];
+      for (const event of personalEvents) {
+        for (const year of years) {
+          if (event.repeat === 'none') {
+            if (event.gregorianDate.startsWith(`${year}-`)) occurrences.push({ event, date: event.gregorianDate });
+            continue;
+          }
+          if (event.repeat === 'gregorian-yearly' || event.repeat === 'both-yearly') {
+            const [, month, day] = event.gregorianDate.split('-').map(Number);
+            const candidate = new Date(year, month - 1, day);
+            if (candidate.getFullYear() === year && candidate.getMonth() === month - 1 && candidate.getDate() === day) {
+              occurrences.push({ event, date: `${year}-${pad(month)}-${pad(day)}` });
+            }
+          }
+          if (event.repeat === 'bohra-yearly' || event.repeat === 'both-yearly') {
+            try {
+              const [start, end] = await Promise.all([
+                convertGregorianToHijri(`${year}-01-01`),
+                convertGregorianToHijri(`${year}-12-31`)
+              ]);
+              const firstHijriYear = Number(start.date.slice(0, 4));
+              const lastHijriYear = Number(end.date.slice(0, 4));
+              const [, month, day] = event.bohraDate.split('-').map(Number);
+              for (let hy = firstHijriYear - 1; hy <= lastHijriYear + 1; hy++) {
+                try {
+                  const converted = await convertHijriToGregorian(`${hy}-${pad(month)}-${pad(day)}`);
+                  if (converted.date.startsWith(`${year}-`)) occurrences.push({ event, date: converted.date });
+                } catch {
+                  // A non-existent Bohra calendar date in this year is skipped, not shifted.
+                }
+              }
+            } catch {
+              // Preserve the rest of the calendar if recurrence conversion is temporarily unavailable.
+            }
+          }
+        }
+      }
+      if (active) {
+        const unique = new Map<string, { event: UserEvent; date: string }>();
+        occurrences
+          .filter(item => visibleDates.has(item.date))
+          .forEach(item => unique.set(`${item.event.id}|${item.date}`, item));
+        setPersonalOccurrences([...unique.values()]);
+      }
+    })();
+    return () => { active = false; };
+  }, [personalEvents, days, yearDays, view]);
+
   const allEvents = useMemo(() => {
     const source = view === 'year' ? Object.values(yearDays).flat() : days;
     const seen = new Set<string>();
@@ -108,9 +172,12 @@ function App() {
     }).sort((a, b) => a.gregorian_date.localeCompare(b.gregorian_date));
   }, [days, yearDays, view]);
 
-  const filteredEvents = allEvents.filter(event =>
-    !query || event.name.toLowerCase().includes(query.toLowerCase()) || category(event).toLowerCase().includes(query.toLowerCase())
-  );
+  const unifiedEvents = [
+    ...allEvents.map(event => ({ kind: 'miqaat' as const, date: event.gregorian_date, title: event.name, subtitle: `${event.hijri_date} · ${category(event)}`, location: locationName(event.location), event })),
+    ...personalOccurrences.map(item => ({ kind: 'personal' as const, date: item.date, title: item.event.title, subtitle: `${item.event.bohraDate} · Personal event`, location: item.event.notes, event: item.event }))
+  ].filter(item => eventFilter === 'all' || item.kind === eventFilter)
+   .filter(item => !query || `${item.title} ${item.subtitle} ${item.location}`.toLowerCase().includes(query.toLowerCase()))
+   .sort((a, b) => a.date.localeCompare(b.date));
 
   const shiftPeriod = (delta: number) => {
     setSelected(null);
@@ -166,10 +233,11 @@ function App() {
           const hd = hijriParts(day.hijriDate)[2];
           const gd = hijriParts(day.gregorianDate)[2];
           const isToday = day.gregorianDate === isoDate(today);
-          const hasEvent = day.miqaats.length > 0;
+          const hasPersonalEvent = personalOccurrences.some(item => item.date === day.gregorianDate);
+          const hasEvent = day.miqaats.length > 0 || hasPersonalEvent;
           const primary = calendarSystem === 'gregorian' ? gd : hd;
           const secondary = calendarSystem === 'gregorian' ? hd : gd;
-          return <button key={day.gregorianDate} className={`date-cell ${isToday ? 'today' : ''} ${hasEvent ? 'has-event' : ''} ${selected?.gregorianDate === day.gregorianDate ? 'selected' : ''}`} onClick={() => setSelected(day)} title={day.miqaats.map(e => e.name).join(', ')}>
+          return <button key={day.gregorianDate} className={`date-cell ${isToday ? 'today' : ''} ${hasEvent ? 'has-event' : ''} ${hasPersonalEvent ? 'has-personal-event' : ''} ${selected?.gregorianDate === day.gregorianDate ? 'selected' : ''}`} onClick={() => setSelected(day)} title={day.miqaats.map(e => e.name).join(', ')}>
             <span className="greg-day">{primary}</span>
             <span className="hijri-day">{pad(secondary)}</span>
             {hasEvent && <i />}
@@ -181,6 +249,7 @@ function App() {
 
   const currentTitle = calendarSystem === 'gregorian' ? fmtGregorianMonth(gYear, gMonth) : `${HIJRI_MONTHS[hMonth - 1]} ${hYear}`;
   const selectedEvents = selected?.miqaats || [];
+  const selectedPersonalEvents = selected ? personalOccurrences.filter(item => item.date === selected.gregorianDate) : [];
 
   return <main className="app-shell">
     <div className="ornament ornament-top" aria-hidden="true" />
@@ -223,20 +292,29 @@ function App() {
         {error && <div className="error"><Info size={18}/><div><strong>Calendar data could not be loaded.</strong><p>{error}</p><small>Please check your connection and try again.</small></div></div>}
         {!loading && !error && view === 'month' && renderMonth(calendarSystem === 'gregorian' ? gMonth : hMonth - 1, days)}
         {!loading && !error && view === 'year' && <div className="year-grid">{Array.from({ length: 12 }, (_, i) => renderMonth(i, yearDays[i] || [], true))}</div>}
-        {selected && <section className="selected-day panel"><div className="panel-heading"><div><span className="eyebrow">SELECTED DAY</span><h3>{selected.hijriFormatted || selected.hijriDate}</h3></div><button className="close-btn" onClick={() => setSelected(null)}>×</button></div><p className="selected-gregorian">{new Date(`${selected.gregorianDate}T12:00:00`).toLocaleDateString('en-CA', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p>{selectedEvents.length ? selectedEvents.map((event, i) => <div className="selected-event" key={`${event.name}-${i}`}>{event.name}<small>{category(event)}</small></div>) : <p className="muted">No miqaat entries listed for this date.</p>}</section>}
+        {selected && <section className="selected-day panel"><div className="panel-heading"><div><span className="eyebrow">SELECTED DAY</span><h3>{selected.hijriFormatted || selected.hijriDate}</h3></div><button className="close-btn" onClick={() => setSelected(null)}>×</button></div><p className="selected-gregorian">{new Date(`${selected.gregorianDate}T12:00:00`).toLocaleDateString('en-CA', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p>{selectedEvents.map((event, i) => <div className="selected-event" key={`m-${event.name}-${i}`}>{event.name}<small>Miqaat · {category(event)}</small></div>)}{selectedPersonalEvents.map(item => <div className="selected-event personal-selected-event" key={`p-${item.event.id}-${item.date}`}>{item.event.title}<small>Personal event · {item.event.repeat === 'none' ? 'Once' : item.event.repeat.replaceAll('-', ' ')}</small></div>)}{!selectedEvents.length && !selectedPersonalEvents.length && <p className="muted">No miqaats or personal events listed for this date.</p>}</section>}
         <div className="legend"><span><i className="legend-event"/> Miqaat listed</span><span><i className="legend-today"/> Today</span><span>Large number: selected calendar · Small number: other calendar</span></div>
       </div>
 
       <aside className="side-column">
         <section className="panel events-panel">
-          <div className="panel-heading"><div><span className="eyebrow">OCCASIONS & REMEMBRANCES</span><h3>{view === 'month' ? 'Miqaat this month' : 'Miqaat this year'}</h3></div><span className="count">{allEvents.length}</span></div>
-          <div className="search-box"><Search size={16}/><input placeholder="Search occasions…" value={query} onChange={e => setQuery(e.target.value)}/></div>
-          {filteredEvents.length === 0 ? <p className="muted">No miqaat entries found for this period.</p> : <div className="event-list">{filteredEvents.map((event, i) => <article className="event-item" key={`${event.name}-${event.hijri_date}-${i}`}>
-            <div className="event-date"><strong>{new Date(`${event.gregorian_date}T12:00:00`).getDate()}</strong><span>{new Date(`${event.gregorian_date}T12:00:00`).toLocaleString('en', { month: 'short' })}</span></div>
-            <div className="event-info"><strong>{event.name}</strong><span>{event.hijri_date} · {category(event)}</span>{locationName(event.location) && <small>{locationName(event.location)}</small>}</div>
-            {event.external_link && <a href={event.external_link} target="_blank" rel="noreferrer" aria-label="More details"><ExternalLink size={14}/></a>}
-          </article>)}</div>}
+          <div className="panel-heading"><div><span className="eyebrow">OCCASIONS & REMEMBRANCES</span><h3>Miqaat & Events</h3></div><span className="count">{unifiedEvents.length}</span></div>
+          <div className="search-box"><Search size={16}/><input placeholder="Search miqaats and events…" value={query} onChange={e => setQuery(e.target.value)}/></div>
+          <div className="event-filters" role="group" aria-label="Filter miqaats and events">
+            <button className={eventFilter === 'all' ? 'active' : ''} onClick={() => setEventFilter('all')}>All</button>
+            <button className={eventFilter === 'miqaat' ? 'active' : ''} onClick={() => setEventFilter('miqaat')}>Miqaats</button>
+            <button className={eventFilter === 'personal' ? 'active' : ''} onClick={() => setEventFilter('personal')}>My events</button>
+          </div>
+          {unifiedEvents.length === 0 ? <p className="muted">No miqaats or events found for this period.</p> : <div className="event-list">{unifiedEvents.map((item, i) =>
+            <article className={`event-item ${item.kind === 'personal' ? 'personal-event-item' : ''}`} key={`${item.kind}-${item.date}-${item.title}-${i}`}>
+              <div className="event-date"><strong>{new Date(`${item.date}T12:00:00`).getDate()}</strong><span>{new Date(`${item.date}T12:00:00`).toLocaleString('en', { month: 'short' })}</span></div>
+              <div className="event-info"><strong>{item.title}</strong><span>{item.subtitle}</span>{item.location && <small>{item.location}</small>}</div>
+              <span className={`event-kind ${item.kind}`}>{item.kind === 'miqaat' ? 'Miqaat' : 'Personal'}</span>
+              {item.kind === 'miqaat' && item.event.external_link && <a href={item.event.external_link} target="_blank" rel="noreferrer" aria-label="More details"><ExternalLink size={14}/></a>}
+            </article>)}</div>}
         </section>
+
+        <UserCalendarPanel onEventsChange={handlePersonalEvents} />
 
         <section className="panel converter-panel">
           <div className="panel-heading"><div><span className="eyebrow">DATE CONVERTER</span><h3>Convert between calendars</h3></div><ArrowLeftRight/></div>
