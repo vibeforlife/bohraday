@@ -5,6 +5,44 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 type CacheEntry = { expiresAt: number; value: unknown };
 const cache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, Promise<unknown>>();
+const PERSISTENT_CACHE = 'bohraday-public-calendar-v1';
+const MAX_PERSISTED_RESPONSES = 150;
+const SEARCH_INDEX_CACHE = 'bohraday-miqaat-search-v1';
+const SEARCH_INDEX_KEY = `${API}/search-index/2026-2035-v2`;
+
+async function readPersistentCache(key: string): Promise<unknown | null> {
+  if (!('caches' in globalThis)) return null;
+  try {
+    const cache = await caches.open(PERSISTENT_CACHE);
+    const response = await cache.match(key);
+    if (!response) return null;
+    const value = await response.clone().json();
+    // Cache API preserves insertion order; delete + put moves a hit to newest.
+    await cache.delete(key);
+    await cache.put(key, response);
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+async function writePersistentCache(key: string, value: unknown): Promise<void> {
+  if (!('caches' in globalThis)) return;
+  try {
+    const cache = await caches.open(PERSISTENT_CACHE);
+    await cache.put(key, new Response(JSON.stringify(value), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    }));
+    const keys = await cache.keys();
+    if (keys.length > MAX_PERSISTED_RESPONSES) {
+      for (const request of keys.slice(0, keys.length - MAX_PERSISTED_RESPONSES)) {
+        await cache.delete(request);
+      }
+    }
+  } catch {
+    // Persistent caching is an enhancement; it must never break online calendar use.
+  }
+}
 
 async function getJson<T>(path: string): Promise<T> {
   const key = `${API}/${path}`;
@@ -15,12 +53,23 @@ async function getJson<T>(path: string): Promise<T> {
   if (pending) return pending as Promise<T>;
 
   const request = (async () => {
-    const response = await fetch(key, { headers: { Accept: 'application/json' } });
+    let response: Response;
+    try {
+      response = await fetch(key, { headers: { Accept: 'application/json' } });
+    } catch (networkError) {
+      const persisted = await readPersistentCache(key);
+      if (persisted !== null) {
+        cache.set(key, { value: persisted, expiresAt: Date.now() + CACHE_TTL_MS });
+        return persisted as T;
+      }
+      throw networkError;
+    }
     if (!response.ok) throw new Error(`Calendar data service returned HTTP ${response.status}.`);
     let json: unknown;
     try { json = await response.json(); }
     catch { throw new Error('Calendar data service returned invalid JSON.'); }
     cache.set(key, { value: json, expiresAt: Date.now() + CACHE_TTL_MS });
+    void writePersistentCache(key, json);
     return json as T;
   })();
   inFlight.set(key, request);
@@ -106,10 +155,10 @@ async function getCalendarMonthForDate(gregorianDate: string): Promise<{ days: C
 }
 
 /**
- * Load a Gregorian month from the upstream full-month calendar endpoint.
- * Only the first and last Gregorian dates are converted to identify the
- * Hijri month(s) intersecting the requested range. Full-month responses are
- * then fetched once per distinct intersecting month and sliced to the range.
+ * Load a Gregorian month from the upstream date endpoint. The endpoint returns
+ * the complete Bohra/Hijri month containing a requested date, which may cover
+ * only one edge of a Gregorian month. Probe every 14 days (and the final date)
+ * so every intersecting Hijri month is represented, then verify full coverage.
  */
 export async function getGregorianMonth(year: number, monthIndex: number): Promise<CalendarDay[]> {
   if (!Number.isInteger(year) || !Number.isInteger(monthIndex) || monthIndex < 0 || monthIndex > 11) {
@@ -117,12 +166,16 @@ export async function getGregorianMonth(year: number, monthIndex: number): Promi
   }
   const first = isoDate(new Date(year, monthIndex, 1));
   const last = isoDate(new Date(year, monthIndex + 1, 0));
+  const expectedDays = new Date(year, monthIndex + 1, 0).getDate();
+  const probeDates = Array.from({ length: Math.ceil(expectedDays / 14) }, (_, index) =>
+    isoDate(new Date(year, monthIndex, 1 + index * 14)),
+  );
+  if (probeDates[probeDates.length - 1] !== last) probeDates.push(last);
   const [firstHijri, lastHijri] = await Promise.all([
     convertGregorianToHijri(first),
     last === first ? Promise.resolve(null) : convertGregorianToHijri(last),
   ]);
-  const dates = [first, ...(lastHijri ? [last] : [])];
-  const monthResponses = await Promise.all(dates.map(getCalendarMonthForDate));
+  const monthResponses = await Promise.all(probeDates.map(getCalendarMonthForDate));
   const byGregorianDate = new Map<string, CalendarDay>();
   for (const response of monthResponses) {
     for (const day of response.days) {
@@ -134,7 +187,6 @@ export async function getGregorianMonth(year: number, monthIndex: number): Promi
     }
   }
   const result: CalendarDay[] = [];
-  const expectedDays = new Date(year, monthIndex + 1, 0).getDate();
   for (let day = 1; day <= expectedDays; day++) {
     const date = isoDate(new Date(year, monthIndex, day));
     const found = byGregorianDate.get(date);
@@ -145,4 +197,155 @@ export async function getGregorianMonth(year: number, monthIndex: number): Promi
     throw new Error('The full-month calendar and date-conversion endpoints disagree. Please retry later.');
   }
   return result;
+}
+
+
+/**
+ * Fetch the complete supported Gregorian range for discovery search.
+ *
+ * The upstream `calendar/{date}?greg=true` endpoint returns the Bohra/Hijri
+ * month containing the requested date, not a Gregorian month. Consequently,
+ * Gregorian month-start requests can leave gaps (especially when a Gregorian
+ * month begins on the final day of a Hijri month). Probe every 28 days instead:
+ * each response should overlap the next, and we independently verify that
+ * every Gregorian date in the supported range was actually returned before
+ * marking the index complete.
+ */
+const SEARCH_START = '2026-01-01';
+const SEARCH_END = '2035-12-31';
+const SEARCH_PROBE_INTERVAL_DAYS = 28;
+
+function addIsoDays(value: string, days: number): string {
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day + days));
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+}
+
+function daysBetweenIso(start: string, end: string): number {
+  const toUtc = (value: string) => {
+    const [year, month, day] = value.split('-').map(Number);
+    return Date.UTC(year, month - 1, day);
+  };
+  return Math.round((toUtc(end) - toUtc(start)) / 86_400_000);
+}
+
+const SEARCH_PROBES = (() => {
+  const dates: string[] = [];
+  for (let date = SEARCH_START; date <= SEARCH_END; date = addIsoDays(date, SEARCH_PROBE_INTERVAL_DAYS)) {
+    dates.push(date);
+  }
+  if (dates[dates.length - 1] !== SEARCH_END) dates.push(SEARCH_END);
+  return dates;
+})();
+
+let miqaatSearchIndexPromise: Promise<Miqaat[]> | null = null;
+let miqaatSearchCompleted = 0;
+const miqaatSearchProgressListeners = new Set<(completed: number, total: number) => void>();
+
+export function loadMiqaatSearchIndex(
+  onProgress?: (completed: number, total: number) => void,
+): Promise<Miqaat[]> {
+  const total = SEARCH_PROBES.length;
+  if (onProgress) {
+    miqaatSearchProgressListeners.add(onProgress);
+    onProgress(miqaatSearchCompleted, total);
+  }
+  if (miqaatSearchIndexPromise) {
+    return miqaatSearchIndexPromise.finally(() => {
+      if (onProgress) miqaatSearchProgressListeners.delete(onProgress);
+    });
+  }
+  miqaatSearchCompleted = 0;
+  miqaatSearchIndexPromise = (async () => {
+    if ('caches' in globalThis) {
+      try {
+        const stored = await (await caches.open(SEARCH_INDEX_CACHE)).match(SEARCH_INDEX_KEY);
+        if (stored) {
+          const saved = await stored.json();
+          if (Array.isArray(saved)) {
+            miqaatSearchCompleted = total;
+            for (const listener of miqaatSearchProgressListeners) listener(total, total);
+            return saved as Miqaat[];
+          }
+        }
+      } catch {
+        // A corrupt or unavailable saved index is rebuilt from the calendar API.
+      }
+    }
+
+    const responses: Array<{ days: CalendarDay[]; miqaats: Miqaat[] } | undefined> = new Array(total);
+    let next = 0;
+    let completed = 0;
+    const worker = async () => {
+      while (true) {
+        const index = next++;
+        if (index >= total) return;
+        const probeDate = SEARCH_PROBES[index];
+        const response = await getCalendarMonthForDate(probeDate);
+        if (!response.days.some(day => day.gregorianDate === probeDate)) {
+          throw new Error(`Calendar data service did not return the requested date ${probeDate}.`);
+        }
+        responses[index] = response;
+        completed += 1;
+        miqaatSearchCompleted = completed;
+        for (const listener of miqaatSearchProgressListeners) listener(completed, total);
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: 3 }, () => worker()));
+
+      // Merge every returned daily date and detect contradictory API responses.
+      const coveredDays = new Map<string, CalendarDay>();
+      const uniqueMiqaats = new Map<string, Miqaat>();
+      for (const response of responses) {
+        if (!response) throw new Error('Global Miqaat search did not finish all calendar requests.');
+        for (const day of response.days) {
+          if (day.gregorianDate < SEARCH_START || day.gregorianDate > SEARCH_END) continue;
+          const existing = coveredDays.get(day.gregorianDate);
+          if (existing && existing.hijriDate !== day.hijriDate) {
+            throw new Error(`Calendar data service returned conflicting Bohra dates for ${day.gregorianDate}.`);
+          }
+          coveredDays.set(day.gregorianDate, day);
+        }
+        for (const event of response.miqaats) {
+          if (event.gregorian_date < SEARCH_START || event.gregorian_date > SEARCH_END) continue;
+          const key = `${event.name}|${event.hijri_date}|${event.gregorian_date}`;
+          if (!uniqueMiqaats.has(key)) uniqueMiqaats.set(key, event);
+        }
+      }
+
+      // Never cache or report a complete index unless every day is covered.
+      const expectedDayCount = daysBetweenIso(SEARCH_START, SEARCH_END) + 1;
+      if (coveredDays.size !== expectedDayCount) {
+        for (let offset = 0; offset < expectedDayCount; offset += 1) {
+          const date = addIsoDays(SEARCH_START, offset);
+          if (!coveredDays.has(date)) {
+            throw new Error(`Calendar data service did not provide ${date}; global search is incomplete.`);
+          }
+        }
+      }
+
+      const index = [...uniqueMiqaats.values()].sort((a, b) =>
+        a.gregorian_date.localeCompare(b.gregorian_date) || a.name.localeCompare(b.name),
+      );
+      if ('caches' in globalThis) {
+        try {
+          const searchCache = await caches.open(SEARCH_INDEX_CACHE);
+          await searchCache.put(SEARCH_INDEX_KEY, new Response(JSON.stringify(index), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          }));
+        } catch {
+          // Search remains usable online if persistent index storage is unavailable.
+        }
+      }
+      return index;
+    } catch (error) {
+      miqaatSearchIndexPromise = null;
+      throw error;
+    }
+  })();
+  return miqaatSearchIndexPromise.finally(() => {
+    if (onProgress) miqaatSearchProgressListeners.delete(onProgress);
+  });
 }

@@ -10,7 +10,7 @@ BohraDay is a React + TypeScript + Vite application for a responsive Dawoodi Boh
 - Gregorian ↔ Hijri date converter.
 - Month/year navigation without a hard-coded 2026–2035 limit.
 - Five-minute API response caching with in-flight request deduplication.
-- Full-month calendar endpoint loading, with conversion cross-checks and complete-day validation.
+- Calendar date-window loading with conversion cross-checks and complete-day validation. Gregorian months are assembled from overlapping 14-day probes; global Miqaat search covers 2026–2035 using 28-day probes plus an explicit final-date probe.
 - Does not invent dates when the API is unavailable.
 
 ## Internal source and integration notes
@@ -25,8 +25,10 @@ The full-month response has been live-checked by the project owner and returned 
 
 The calendar adapter now:
 
-- Converts only the first and last Gregorian dates to identify the boundary Bohra dates.
-- Fetches the full-month calendar response for both boundaries and merges the returned day records.
+- Converts the first and last Gregorian dates and checks those results against the calendar data.
+- Probes the calendar endpoint every 14 days (and the final date) because its returned date window is aligned to the Bohra/Misri month rather than Gregorian month boundaries.
+- Merges overlapping/adjacent date windows and verifies that every Gregorian day in the requested month is present.
+- Builds global Miqaat discovery across 2026–2035 using 28-day probes plus an explicit final-date probe, and verifies complete daily coverage before caching the index.
 - Requires every Gregorian day in the requested month to be present.
 - Cross-checks the first and last daily records against the conversion endpoint.
 - Associates a miqaat only when both its Gregorian and Bohra dates match the day record; mismatches are not silently attached to another day.
@@ -99,3 +101,12 @@ npm run dev
 Open the local URL printed by Vite. Register an account, verify the email, sign in again, then create a private event. CSV import/export is available in My calendar.
 
 See `docs/COMBINED-RELEASE-STATUS.md` for explicit implementation boundaries. Family sharing, XLSX support, recurrence expansion in calendar views, and independent miqaat certification are not represented as complete.
+
+
+## Basic offline and installable app
+
+BohraDay includes a lightweight web app manifest and service worker. On supported browsers, users can install it from the browser's install/share menu. iOS users can use Safari's Share → Add to Home Screen flow.
+
+The service worker caches the application shell and same-origin build assets. Public calendar API responses are separately retained in the browser Cache API (up to 150 most recently used responses) and can be used as a fallback when the network is unavailable. Cached calendar data may be out of date; reconnect to refresh it.
+
+Personal-event operations remain online-only. The app does not implement offline personal-event writes, background synchronization, or conflict resolution. Private Firestore data is not added to the public calendar cache.
